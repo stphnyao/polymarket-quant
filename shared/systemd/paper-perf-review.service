@@ -1,0 +1,14 @@
+[Unit]
+Description=cross-sport rolling perf review — Discord embed
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/shared
+EnvironmentFile=-/opt/paper-mlb/.env
+EnvironmentFile=-/opt/paper-lol/.env
+ExecStart=/usr/bin/python3 /opt/shared/perf_review.py
+StandardOutput=append:/opt/shared/logs/perf_review.log
+StandardError=append:/opt/shared/logs/perf_review.log
+TimeoutStartSec=300

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.ipynb_checkpoints/
+.ruff_cache/
+data/*.parquet
+data/*.json
+data/*.csv
+data/historical/
+!data/.gitkeep
+catboost_info/

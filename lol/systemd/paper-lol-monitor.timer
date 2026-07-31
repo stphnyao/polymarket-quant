@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-lol monitor — daily at 14:00 UTC (after settle at 13:00)
+
+[Timer]
+OnCalendar=*-*-* 14:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

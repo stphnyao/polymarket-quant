@@ -1,0 +1,13 @@
+[Unit]
+Description=paper-cs2 model-assisted favorite signal scan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paper-cs2
+EnvironmentFile=/opt/paper-cs2/.env
+ExecStart=/bin/bash /opt/paper-cs2/scripts/run_favorite_scan.sh
+StandardOutput=append:/opt/paper-cs2/logs/favorite_scan.log
+StandardError=append:/opt/paper-cs2/logs/favorite_scan.log
+TimeoutStartSec=600

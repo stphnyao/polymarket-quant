@@ -1,0 +1,10 @@
+[Unit]
+Description=Run MLB in-game truth-discount scanner during the daily MLB slate
+
+[Timer]
+OnCalendar=*-*-* 13:00:00 UTC
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

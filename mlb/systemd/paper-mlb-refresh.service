@@ -1,0 +1,13 @@
+[Unit]
+Description=paper-mlb refresh: rebuild all feature parquets from latest MLB data
+After=network-online.target paper-mlb-settle.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paper-mlb
+EnvironmentFile=/opt/paper-mlb/.env
+ExecStart=/opt/paper-mlb/scripts/run_refresh.sh
+StandardOutput=append:/opt/paper-mlb/logs/refresh.log
+StandardError=append:/opt/paper-mlb/logs/refresh.log
+TimeoutStartSec=3600

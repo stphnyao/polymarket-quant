@@ -1,0 +1,54 @@
+# ---- secrets: never commit -------------------------------------------------
+.env
+.env.*
+*.env
+env.*
+*secret*
+
+# ...but the template must ship
+!.env.example
+*credential*
+*private_key*
+*.key
+*.pem
+*.p12
+id_rsa*
+id_ed25519*
+
+# ---- environments and build artefacts --------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+target/
+node_modules/
+.next/
+dist/
+build/
+
+# ---- data: large, regenerable, or not ours to redistribute -----------------
+data/
+*.csv
+*.parquet
+*.pkl
+*.joblib
+*.db
+*.sqlite*
+*.npy
+*.pt
+*.onnx
+_sackmann_atp/
+_sackmann_wta/
+
+# ---- logs and local state --------------------------------------------------
+logs/
+*.log
+state.json
+seen.json
+
+# ---- os / editor -----------------------------------------------------------
+.DS_Store
+*.swp
+.idea/
+.vscode/

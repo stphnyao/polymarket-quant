@@ -1,0 +1,18 @@
+[Unit]
+Description=paper-tennis pretip — every 3h between 08:00 and 23:00 UTC (covers global tennis day)
+
+[Timer]
+# Covers ATP/WTA play windows: 08:00 (Asia/EU mid-day), 11:00 (EU prime),
+# 14:00 (EU evening + US morning), 17:00 (US afternoon), 20:00 (US evening),
+# 23:00 (LatAm). Each run scores matches starting in the next 4h.
+OnCalendar=*-*-* 08:00:00 UTC
+OnCalendar=*-*-* 11:00:00 UTC
+OnCalendar=*-*-* 14:30:00 UTC
+OnCalendar=*-*-* 17:00:00 UTC
+OnCalendar=*-*-* 20:00:00 UTC
+OnCalendar=*-*-* 23:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

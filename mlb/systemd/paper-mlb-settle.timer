@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-mlb settle trigger (14:00 UTC = 10:00 ET, after late West Coast games end)
+
+[Timer]
+OnCalendar=*-*-* 14:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-mlb pretip trigger (22:00 UTC = 18:00 ET, ~1h before typical 7pm ET MLB starts)
+
+[Timer]
+OnCalendar=*-*-* 22:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

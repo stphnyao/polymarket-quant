@@ -1,0 +1,11 @@
+[Unit]
+Description=cross-sport perf review — every Monday + after daily settle
+
+[Timer]
+# Daily after settle timers complete (most settle at 13:00 UTC)
+OnCalendar=*-*-* 14:30:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

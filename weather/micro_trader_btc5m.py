@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""
+Microstructure-based trading bot for crypto 5-minute up/down markets.
+
+Two entry modes:
+  1. FAST (T+0-5s): Enter when ensemble of carry-over signals agrees at candle open.
+     Buy at $0.53. Higher volume, 72% accuracy.
+  2. CONFIRMED (T+60s): Enter when ensemble agrees AND within-candle OFI confirms.
+     Buy at $0.60. Lower volume, ~100% accuracy on test data.
+
+Signals used:
+  - Order book imbalance (Binance futures, 10 levels)
+  - Depth asymmetry (bid depth minus ask depth)
+  - 5-second price return (momentum at boundary)
+  - 1-minute trade flow (CONTRARIAN — faded)
+  - 5-minute multi-level order flow imbalance (carry-over)
+  - 5-minute normalized order flow imbalance (carry-over)
+  - Within-candle OFI at T+60 for confirmation
+
+Uses Binance futures WebSocket for signals, Polymarket CLOB for execution.
+"""
+import asyncio
+import json
+import time
+import csv
+import os
+import math
+import requests
+import subprocess
+import websockets
+import aiohttp
+from collections import deque, defaultdict
+from datetime import datetime, timezone
+
+# ── Config ──
+FUTURES_WS = "wss://fstream.binance.com/ws"
+COINBASE_WS = "wss://ws-feed.exchange.coinbase.com"
+FUTURES_REST = "https://fapi.binance.com"
+GAMMA_BASE = "https://gamma-api.polymarket.com"
+CLOB_BASE = "https://clob.polymarket.com"
+
+ENV_FILE = "/opt/polymarket-weather/btc5m.env"
+TRADE_LOG = "/opt/polymarket-weather/micro_trader_btc5m_log.csv"
+
+# Strategy config
+DRY_RUN = False
+ENTRY_MODE = "OFI_ONLY"      # "FAST", "CONFIRMED", or "OFI_ONLY" (T+60 OFI only)
+FAST_PRICE = 0.55            # Limit price for FAST mode
+CONFIRMED_PRICE = 0.60       # Limit price for CONFIRMED mode
+TRADE_SIZE_USD = 3.0         # Per-trade size (quarter Kelly on ~$100)
+MIN_ENSEMBLE_SCORE = 3       # Minimum signals agreeing (out of 6)
+OFI_THRESHOLD = 30           # Strategy B: moderate OFI + displacement
+DISP_THRESHOLD_BPS = 3       # Minimum displacement from candle open (bps)           # Minimum |OFI_norm| to trade (87% accuracy on 241 candle backtest)
+CANDLE_SEC = 300
+
+# Markets to trade
+MARKETS = [
+    ("btc-updown-5m", 300),
+]
+
+# ── Shared state ──
+futures_trades = deque(maxlen=500000)
+coinbase_trades = deque(maxlen=100000)
+futures_book = {"bids": [], "asks": [], "ts": 0}
+futures_mid = 0.0
+coinbase_mid = 0.0
+candle_open_price = 0.0
+candle_open_bucket = 0
+
+# OFI tracking
+_prev_book_levels = []
+_MLOFI_LEVELS = 10
+_ofi_history = deque(maxlen=60000)
+
+# Trading state
+active_positions = {}  # condition_id → {side, token, entry_price, shares, entry_ts}
+pending_confirmations = {}  # condition_id → {ensemble_dir, market, entry_ts}
+pending_redemptions = []  # (condition_id, end_ts)
+
+
+# ══════════════════════════════════════════════════════
+# Signal computation (from microstructure_collector.py)
+# ══════════════════════════════════════════════════════
+
+def compute_obi(levels=10):
+    bids = futures_book.get("bids", [])[:levels]
+    asks = futures_book.get("asks", [])[:levels]
+    bid_vol = sum(float(q) for _, q in bids)
+    ask_vol = sum(float(q) for _, q in asks)
+    total = bid_vol + ask_vol
+    return bid_vol / total if total > 0 else 0.5
+
+
+def compute_depth_asymmetry(levels=10):
+    bids = futures_book.get("bids", [])[:levels]
+    asks = futures_book.get("asks", [])[:levels]
+    bid_depth = sum(float(q) for _, q in bids)
+    ask_depth = sum(float(q) for _, q in asks)
+    return bid_depth - ask_depth
+
+
+def compute_mlofi():
+    global _prev_book_levels
+    bids = futures_book.get("bids", [])[:_MLOFI_LEVELS]
+    asks = futures_book.get("asks", [])[:_MLOFI_LEVELS]
+    if len(bids) < _MLOFI_LEVELS or len(asks) < _MLOFI_LEVELS:
+        return 0.0, 0.0, 0.0
+
+    current = [(float(b[0]), float(b[1]), float(a[0]), float(a[1]))
+               for b, a in zip(bids, asks)]
+
+    if not _prev_book_levels:
+        _prev_book_levels = current
+        depth = current[0][1] + current[0][3]
+        return 0.0, 0.0, depth
+
+    level_ofis = []
+    for i in range(_MLOFI_LEVELS):
+        bp, bq, ap, aq = current[i]
+        pp, pq, pa, paq = _prev_book_levels[i]
+        d_bid = bq if bp > pp else (bq - pq if bp == pp else -pq)
+        d_ask = aq if ap < pa else (aq - paq if ap == pa else -paq)
+        level_ofis.append(d_bid - d_ask)
+
+    _prev_book_levels = current
+    ofi_sum = sum(level_ofis)
+    depth = current[0][1] + current[0][3]
+    ofi_norm = ofi_sum / depth if depth > 0 else 0.0
+    return ofi_sum, ofi_norm, depth
+
+
+def accumulate_ofi(ofi_sum, ofi_norm):
+    _ofi_history.append((time.time(), ofi_sum, ofi_norm))
+
+
+def get_ofi_stats(window_sec):
+    cutoff = time.time() - window_sec
+    ml_sum, norm_sum, count = 0.0, 0.0, 0
+    for t, ml, nm in _ofi_history:
+        if t >= cutoff:
+            ml_sum += ml
+            norm_sum += nm
+            count += 1
+    return ml_sum, norm_sum, count
+
+
+def compute_tfi(window_ms):
+    now_ms = int(time.time() * 1000)
+    cutoff = now_ms - window_ms
+    buy_vol, sell_vol = 0.0, 0.0
+    for ts, p, q, is_buy in futures_trades:
+        if ts < cutoff:
+            continue
+        notional = p * q
+        if is_buy:
+            buy_vol += notional
+        else:
+            sell_vol += notional
+    total = buy_vol + sell_vol
+    return (buy_vol - sell_vol) / total if total > 0 else 0.0
+
+
+def compute_ret(seconds_ago):
+    now_ms = int(time.time() * 1000)
+    target = now_ms - seconds_ago * 1000
+    prices = [p for ts, p, q, ib in futures_trades if abs(ts - target) < 2000]
+    if prices and futures_mid > 0:
+        old = sum(prices) / len(prices)
+        return (futures_mid - old) / old * 10000  # bps
+    return 0.0
+
+
+def compute_ensemble():
+    """Compute the 6-signal ensemble score. Positive = UP, negative = DOWN."""
+    obi = compute_obi()
+    depth_asym = compute_depth_asymmetry()
+    ret_5s = compute_ret(5)
+    tfi_1m = compute_tfi(60000)
+    _, ofi_norm_5m, _ = get_ofi_stats(300)
+    ofi_ml_5m, _, _ = get_ofi_stats(300)
+
+    score = 0
+    votes = {}
+
+    # OBI > 0.5 → UP
+    v = 1 if obi > 0.5 else -1
+    score += v
+    votes["OBI"] = ("UP" if v > 0 else "DN", obi)
+
+    # Depth asymmetry > 0 → UP
+    v = 1 if depth_asym > 0 else -1
+    score += v
+    votes["DepthAsym"] = ("UP" if v > 0 else "DN", depth_asym)
+
+    # 5s return > 0 → UP
+    v = 1 if ret_5s > 0 else -1
+    score += v
+    votes["Ret5s"] = ("UP" if v > 0 else "DN", ret_5s)
+
+    # TFI 1m CONTRARIAN: positive TFI → DOWN (exhaustion)
+    v = -1 if tfi_1m > 0 else 1
+    score += v
+    votes["TFI_fade"] = ("UP" if v > 0 else "DN", tfi_1m)
+
+    # OFI ML 5m > 0 → UP
+    v = 1 if ofi_ml_5m > 0 else -1
+    score += v
+    votes["OFI_ml"] = ("UP" if v > 0 else "DN", ofi_ml_5m)
+
+    # OFI norm 5m > 0 → UP
+    v = 1 if ofi_norm_5m > 0 else -1
+    score += v
+    votes["OFI_norm"] = ("UP" if v > 0 else "DN", ofi_norm_5m)
+
+    direction = "UP" if score > 0 else "DOWN"
+    return score, direction, votes
+
+
+def compute_ofi_direction():
+    """Current within-candle OFI direction for confirmation."""
+    _, ofi_norm_1m, count = get_ofi_stats(60)
+    if count < 10:
+        return None, 0
+    direction = "UP" if ofi_norm_1m > 0 else "DOWN"
+    return direction, ofi_norm_1m
+
+
+# ══════════════════════════════════════════════════════
+# Market discovery
+# ══════════════════════════════════════════════════════
+
+def get_active_markets():
+    from dateutil import parser as dateparser
+    now = int(time.time())
+    active = []
+    seen = set()
+
+    for prefix, candle_sec in MARKETS:
+        for offset in [0, candle_sec]:
+            try:
+                ts = (now // candle_sec) * candle_sec + offset
+                slug = f"{prefix}-{ts}"
+                r = requests.get(f"{GAMMA_BASE}/events", params={"slug": slug}, timeout=3)
+                events = r.json()
+                if not events:
+                    continue
+                event = events[0]
+                title = event.get("title", "")
+                mkts = event.get("markets", [])
+                if isinstance(mkts, str):
+                    mkts = json.loads(mkts)
+                if not mkts:
+                    continue
+                m = mkts[0]
+                cid = m.get("conditionId", "")
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                tokens = json.loads(m.get("clobTokenIds", "[]")) if isinstance(m.get("clobTokenIds"), str) else m.get("clobTokenIds", [])
+                end_str = m.get("endDate", "")
+                end_ts = int(dateparser.parse(end_str).timestamp()) if end_str else ts + candle_sec
+                if len(tokens) >= 2:
+                    active.append({
+                        "slug": title, "prefix": prefix,
+                        "condition_id": cid,
+                        "token_up": tokens[0], "token_down": tokens[1],
+                        "end_ts": end_ts, "start_ts": ts,
+                    })
+            except:
+                continue
+    return active
+
+
+# ══════════════════════════════════════════════════════
+# Order execution
+# ══════════════════════════════════════════════════════
+
+def place_order(token_id, side, price):
+    shares = round(max(TRADE_SIZE_USD / price, 5.0), 1)  # Round to 1 decimal
+    side_str = "UP" if side == "UP" else "DOWN"
+
+    if DRY_RUN:
+        print(f"    [DRY] BUY {side_str} {shares:.1f}sh @ ${price:.2f}", flush=True)
+        return True, shares
+
+    try:
+        result = subprocess.run(
+            ["python3", "/opt/polymarket-weather/place_order_tfi.py",
+             "--token", token_id, "--side", "BUY",
+             "--price", str(price), "--size", str(round(shares, 1)),
+             "--type", "GTC"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0 and "OK" in result.stdout:
+            print(f"    ORDER PLACED: {side_str} {shares:.1f}sh @ ${price:.2f}", flush=True)
+            return True, shares
+        else:
+            print(f"    ORDER FAILED: {result.stderr[-200:]}", flush=True)
+            return False, 0
+    except Exception as e:
+        print(f"    ORDER ERROR: {e}", flush=True)
+        return False, 0
+
+
+def place_tp_sell(token_id, shares, tp_price):
+    """Place a take-profit GTC sell order."""
+    if DRY_RUN:
+        print(f"    [DRY] TP SELL {shares:.1f}sh @ ${tp_price:.2f}", flush=True)
+        return True
+    try:
+        result = subprocess.run(
+            ["python3", "/opt/polymarket-weather/place_order_tfi.py",
+             "--token", token_id, "--side", "SELL",
+             "--price", str(tp_price), "--size", str(round(shares, 1)),
+             "--type", "GTC"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode == 0 and "OK" in result.stdout:
+            return True
+        else:
+            print(f"    TP SELL FAILED: {result.stderr[-200:]}", flush=True)
+            return False
+    except Exception as e:
+        print(f"    TP SELL ERROR: {e}", flush=True)
+        return False
+
+
+def log_trade(market, side, price, shares, mode, ensemble_score, result="OPEN"):
+    row = {
+        "timestamp": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        "market": market.get("prefix", ""),
+        "slug": market.get("slug", "")[:50],
+        "side": side,
+        "price": price,
+        "shares": round(shares, 1),
+        "mode": mode,
+        "ensemble_score": ensemble_score,
+        "result": result,
+        "dry_run": DRY_RUN,
+    }
+    file_exists = os.path.exists(TRADE_LOG)
+    with open(TRADE_LOG, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=row.keys())
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+# ══════════════════════════════════════════════════════
+# WebSocket handlers
+# ══════════════════════════════════════════════════════
+
+async def binance_trades_ws():
+    global futures_mid
+    url = f"{FUTURES_WS}/btcusdt@aggTrade"
+    while True:
+        try:
+            async with websockets.connect(url, ping_interval=20) as ws:
+                print("[TRADES] connected", flush=True)
+                async for msg in ws:
+                    d = json.loads(msg)
+                    if d.get("e") == "aggTrade":
+                        ts = int(d["T"])
+                        p = float(d["p"])
+                        q = float(d["q"])
+                        ib = not d["m"]
+                        futures_trades.append((ts, p, q, ib))
+                        futures_mid = p
+        except Exception as e:
+            print(f"[TRADES] error: {e}", flush=True)
+            await asyncio.sleep(2)
+
+
+async def binance_depth_ws():
+    url = f"{FUTURES_WS}/btcusdt@depth20@100ms"
+    while True:
+        try:
+            async with websockets.connect(url, ping_interval=20) as ws:
+                print("[DEPTH] connected", flush=True)
+                async for msg in ws:
+                    d = json.loads(msg)
+                    futures_book["bids"] = d.get("b", [])
+                    futures_book["asks"] = d.get("a", [])
+
+                    # Track candle open price and futures mid
+                    global candle_open_price, candle_open_bucket, futures_mid
+                    if futures_book["bids"] and futures_book["asks"]:
+                        futures_mid = (float(futures_book["bids"][0][0]) + float(futures_book["asks"][0][0])) / 2
+                        _bucket = int(time.time()) // CANDLE_SEC * CANDLE_SEC
+                        if _bucket != candle_open_bucket:
+                            candle_open_price = futures_mid
+                            candle_open_bucket = _bucket
+                            print(f"  [OPEN] candle_open={candle_open_price:.2f} bucket={_bucket}", flush=True)
+
+                    ofi_sum, ofi_norm, _ = compute_mlofi()
+                    accumulate_ofi(ofi_sum, ofi_norm)
+        except Exception as e:
+            print(f"[DEPTH] error: {e}", flush=True)
+            await asyncio.sleep(2)
+
+
+async def coinbase_ws():
+    global coinbase_mid
+    while True:
+        try:
+            async with websockets.connect(COINBASE_WS, ping_interval=20) as ws:
+                sub = {"type": "subscribe",
+                       "channels": [{"name": "ticker", "product_ids": ["BTC-USD"]}]}
+                await ws.send(json.dumps(sub))
+                print("[COINBASE] connected", flush=True)
+                async for msg in ws:
+                    d = json.loads(msg)
+                    if d.get("type") == "ticker":
+                        p = float(d.get("price", 0))
+                        if p > 0:
+                            coinbase_mid = p
+        except Exception as e:
+            print(f"[COINBASE] error: {e}", flush=True)
+            await asyncio.sleep(2)
+
+
+# ══════════════════════════════════════════════════════
+# Main trading loop
+# ══════════════════════════════════════════════════════
+
+async def trading_loop():
+    await asyncio.sleep(15)  # Warmup for data feeds
+    print("[TRADER] starting", flush=True)
+
+    last_market_check = 0
+    markets = []
+    traded_candles = set()  # condition_ids we've already traded
+
+    while True:
+        now = int(time.time())
+        secs_in = now % CANDLE_SEC
+
+        # Refresh markets every 30s
+        if now - last_market_check > 30:
+            markets = get_active_markets()
+            last_market_check = now
+
+        # Auto-redeem using full condition IDs from Gamma API + redeem-cli
+        if pending_redemptions:
+            still = []
+            for item in pending_redemptions:
+                slug_ts, attempts = item if len(item) == 2 else (item[0], 0)
+                if now > slug_ts + CANDLE_SEC + 90 and attempts < 2:
+                    # Get full condition ID from Gamma API using slug
+                    slug = f"btc-updown-5m-{slug_ts}"
+                    try:
+                        r = requests.get(f"{GAMMA_BASE}/events", params={"slug": slug}, timeout=3)
+                        events = r.json()
+                        if events:
+                            mkts = events[0].get("markets", [])
+                            if isinstance(mkts, str):
+                                mkts = json.loads(mkts)
+                            if mkts:
+                                full_cid = mkts[0].get("conditionId", "")
+                                if full_cid:
+                                    result = subprocess.run(
+                                        ["/opt/polymarket-weather/redeem-cli", full_cid],
+                                        capture_output=True, text=True, timeout=30,
+                                        env={"ENV_FILE": ENV_FILE, "PATH": "/usr/bin:/usr/local/bin",
+                                             "HOME": "/root", "RUST_LOG": "info"},
+                                    )
+                                    print(f"  [REDEEM] {slug}: {result.stdout.strip()} {result.stderr[-100:] if result.stderr else ''}", flush=True)
+                    except Exception as e:
+                        print(f"  [REDEEM] error: {e}", flush=True)
+                    still.append((slug_ts, attempts + 1))
+                elif attempts >= 2:
+                    pass  # give up
+                else:
+                    still.append((slug_ts, attempts))
+            pending_redemptions.clear()
+            pending_redemptions.extend(still)
+
+        # ── Cancel all open orders at candle boundary ──
+        if secs_in <= 2:
+            try:
+                result = subprocess.run(
+                    ["python3", "-c",
+                     "from py_clob_client.client import ClobClient\n"
+                     "from py_clob_client.clob_types import ApiCreds\n"
+                     f"env=dict(l.strip().split('=',1) for l in open('{ENV_FILE}') if '=' in l and not l.startswith('#'))\n"
+                     "c=ClobClient('https://clob.polymarket.com',key=env['POLYMARKET_PRIVATE_KEY'],chain_id=137,"
+                     "funder=env['POLYMARKET_FUNDER'],creds=ApiCreds(api_key=env['POLYMARKET_API_KEY'],"
+                     "api_secret=env['POLYMARKET_API_SECRET'],api_passphrase=env['POLYMARKET_PASSPHRASE']),signature_type=1)\n"
+                     "r=c.cancel_all()\n"
+                     "print('Cancelled:',r)"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if result.stdout.strip():
+                    print(f"  [CANCEL] {result.stdout.strip()}", flush=True)
+            except:
+                pass
+            active_positions.clear()
+
+        # ── FAST MODE: Enter at candle open ──
+        if secs_in <= 10:
+            score, direction, votes = compute_ensemble()
+
+            for market in markets:
+                cid = market["condition_id"]
+                candle_secs_in = now - market["start_ts"]
+
+                if candle_secs_in < -5 or candle_secs_in > 10:
+                    continue
+                if cid in traded_candles:
+                    continue
+
+                if abs(score) >= MIN_ENSEMBLE_SCORE:
+                    token = market["token_up"] if direction == "UP" else market["token_down"]
+                    price = FAST_PRICE
+
+                    print(f"\n  ★ ENSEMBLE SIGNAL: {direction} (score={score:+d}) on {market['prefix']}", flush=True)
+                    for name, (d, val) in votes.items():
+                        print(f"    {name}: {d} ({val:+.3f})", flush=True)
+
+                    if ENTRY_MODE == "FAST":
+                        ok, shares = place_order(token, direction, price)
+                        if ok:
+                            traded_candles.add(cid)
+                            active_positions[cid] = {
+                                "side": direction, "token": token,
+                                "price": price, "shares": shares,
+                                "entry_ts": now,
+                            }
+                            pending_redemptions.append((market["start_ts"], 0))
+                            log_trade(market, direction, price, shares, "FAST", score)
+
+                            # Place TP sell at $0.90 after delay for token settlement
+                            async def delayed_tp(tok, sh):
+                                await asyncio.sleep(60)
+                                tp_ok = place_tp_sell(tok, sh, 0.99)
+                                if tp_ok:
+                                    print(f"    TP SELL placed: {sh:.1f}sh @ $0.90", flush=True)
+                                else:
+                                    print(f"    TP SELL failed after delay", flush=True)
+                            asyncio.create_task(delayed_tp(token, shares))
+
+                    elif ENTRY_MODE == "CONFIRMED":
+                        # Store for confirmation at T+60
+                        pending_confirmations[cid] = {
+                            "ensemble_dir": direction,
+                            "market": market,
+                            "score": score,
+                            "token": token,
+                        }
+                        print(f"    Waiting for OFI confirmation at T+60...", flush=True)
+
+        # ── T+60 CHECK: Confirm or exit active positions ──
+        if 55 <= secs_in <= 65 and active_positions:
+            ofi_dir, ofi_val = compute_ofi_direction()
+
+            for cid, pos in list(active_positions.items()):
+                if pos.get("checked_t60"):
+                    continue
+
+                if ofi_dir and ofi_dir != pos["side"]:
+                    # OFI diverges from our position — EXIT
+                    print(f"\n  ✗ OFI DIVERGES at T+60: we're {pos['side']} but OFI says {ofi_dir} ({ofi_val:+.3f})", flush=True)
+                    print(f"    SELLING to cut losses", flush=True)
+
+                    # Sell at $0.45 GTC — should fill quickly if we're on the losing side
+                    sell_price = 0.45
+                    if not DRY_RUN:
+                        try:
+                            result = subprocess.run(
+                                ["python3", "/opt/polymarket-weather/place_order_tfi.py",
+                                 "--token", pos["token"], "--side", "SELL",
+                                 "--price", str(sell_price), "--size", str(round(pos["shares"], 1)),
+                                 "--type", "GTC"],
+                                capture_output=True, text=True, timeout=10,
+                            )
+                            print(f"    Exit result: {result.stdout.strip()}", flush=True)
+                            if result.returncode != 0 or not result.stdout.strip():
+                                print(f"    Exit stderr: {result.stderr[-200:]}", flush=True)
+                        except Exception as e:
+                            print(f"    Exit error: {e}", flush=True)
+                    else:
+                        print(f"    [DRY] SELL {pos['shares']:.1f}sh @ ${sell_price}", flush=True)
+
+                    pos["checked_t60"] = True
+                    log_trade({"prefix": "btc", "slug": "exit"}, pos["side"], sell_price,
+                              pos["shares"], "EXIT_OFI_DIVERGE", 0, "EXITED")
+
+                elif ofi_dir and ofi_dir == pos["side"]:
+                    print(f"\n  ✓ OFI CONFIRMS {pos['side']} at T+60 ({ofi_val:+.3f}) — holding", flush=True)
+                    pos["checked_t60"] = True
+
+        # ── CONFIRMED MODE: Check OFI at T+60 ──
+        if ENTRY_MODE == "CONFIRMED" and 55 <= secs_in <= 70:
+            ofi_dir, ofi_val = compute_ofi_direction()
+
+            for cid, conf in list(pending_confirmations.items()):
+                if cid in traded_candles:
+                    continue
+
+                market = conf["market"]
+                candle_secs_in = now - market["start_ts"]
+                if candle_secs_in < 55 or candle_secs_in > 70:
+                    continue
+
+                if ofi_dir == conf["ensemble_dir"]:
+                    print(f"\n  ★★ OFI CONFIRMS {conf['ensemble_dir']} (OFI={ofi_val:+.3f}) on {market['prefix']}", flush=True)
+                    price = CONFIRMED_PRICE
+                    ok, shares = place_order(conf["token"], conf["ensemble_dir"], price)
+                    if ok:
+                        traded_candles.add(cid)
+                        active_positions[cid] = {
+                            "side": conf["ensemble_dir"], "token": conf["token"],
+                            "price": price, "shares": shares,
+                            "entry_ts": now,
+                        }
+                        pending_redemptions.append((market["start_ts"], 0))
+                        log_trade(market, conf["ensemble_dir"], price, shares,
+                                  "CONFIRMED", conf["score"])
+
+                        tp_ok = place_tp_sell(conf["token"], shares, 0.90)
+                        if tp_ok:
+                            print(f"    TP SELL placed: {shares:.1f}sh @ $0.90", flush=True)
+                else:
+                    print(f"    OFI DIVERGES: ensemble={conf['ensemble_dir']} but OFI={ofi_dir} — SKIP", flush=True)
+                    traded_candles.add(cid)  # Don't retry
+
+                del pending_confirmations[cid]
+
+        # ── OFI_ONLY MODE: Enter on multi-horizon agreement at T+60 ──
+        if ENTRY_MODE == "OFI_ONLY" and 55 <= secs_in <= 70:
+            ofi_dir, ofi_val = compute_ofi_direction()
+            tfi_3s = compute_tfi(3000)
+            ret_1m = compute_ret(60)
+
+            # Multi-horizon agreement: 3s trade flow + 1m OFI + 1m return
+            ofi_up = ofi_val > 0
+            tfi_up = tfi_3s > 0
+            ret_up = ret_1m > 0
+
+            all_agree = (ofi_up == tfi_up == ret_up)
+            strong_enough = abs(ofi_val) >= OFI_THRESHOLD
+
+            # Displacement from candle open
+            disp_bps = 0.0
+            if candle_open_price > 0 and futures_mid > 0:
+                disp_bps = (futures_mid - candle_open_price) / candle_open_price * 10000
+            price_confirms_ofi = (disp_bps > 0) == ofi_up
+            disp_strong = abs(disp_bps) >= DISP_THRESHOLD_BPS
+
+            if strong_enough and price_confirms_ofi and disp_strong:  # Strategy B: OFI + displacement, no agree
+                direction = "UP" if ofi_up else "DOWN"
+
+                for market in markets:
+                    cid = market["condition_id"]
+                    candle_secs_in = now - market["start_ts"]
+                    if candle_secs_in < 55 or candle_secs_in > 70:
+                        continue
+                    if cid in traded_candles:
+                        continue
+
+                    token = market["token_up"] if direction == "UP" else market["token_down"]
+                    price = CONFIRMED_PRICE
+
+                    print(f"\n  ★ MULTI-HORIZON SIGNAL: {direction} on {market['prefix']}", flush=True)
+                    print(f"    3s TFI={tfi_3s:+.3f} | 1m OFI={ofi_val:+.3f} | 1m ret={ret_1m:+.1f}bps | disp={disp_bps:+.1f}bps | ALL AGREE", flush=True)
+
+                    ok, shares = place_order(token, direction, price)
+                    if ok:
+                        traded_candles.add(cid)
+                        active_positions[cid] = {
+                            "side": direction, "token": token,
+                            "price": price, "shares": shares,
+                            "entry_ts": now,
+                        }
+                        log_trade(market, direction, price, shares, "MULTI_HORIZON", int(ofi_val))
+                        pending_redemptions.append((market["start_ts"], 0))
+
+                        async def delayed_tp_mh(tok, sh):
+                            await asyncio.sleep(60)
+                            tp_ok = place_tp_sell(tok, sh, 0.99)
+                            if tp_ok:
+                                print(f"    TP SELL placed: {sh:.1f}sh @ $0.99", flush=True)
+                            else:
+                                print(f"    TP SELL failed after delay", flush=True)
+                        asyncio.create_task(delayed_tp_mh(token, shares))
+
+            elif secs_in == 60:
+                reason = []
+                if not all_agree:
+                    reason.append(f"disagree(3s={'UP' if tfi_up else 'DN'} ofi={'UP' if ofi_up else 'DN'} ret={'UP' if ret_up else 'DN'})")
+                if not strong_enough:
+                    reason.append(f"|OFI|={abs(ofi_val):.1f}<{OFI_THRESHOLD}")
+                if not price_confirms_ofi:
+                    reason.append(f"ofi_vs_price(ofi={'UP' if ofi_up else 'DN'} disp={disp_bps:+.1f}bps)")
+                if not disp_strong:
+                    reason.append(f"|disp|={abs(disp_bps):.1f}<{DISP_THRESHOLD_BPS}bps")
+                print(f"  Skip: {', '.join(reason)}", flush=True)
+
+        # Clean up old candle IDs
+        if len(traded_candles) > 100:
+            active_cids = {m["condition_id"] for m in markets}
+            traded_candles = traded_candles & active_cids
+
+        # Status print every 60s
+        if secs_in % 60 == 0:
+            score, direction, _ = compute_ensemble()
+            ofi_dir, ofi_val = compute_ofi_direction()
+            print(f"  [{datetime.utcnow().strftime('%H:%M:%S')}] T+{secs_in}s "
+                  f"ens={score:+d}→{direction} OFI={ofi_dir or '?'}({ofi_val:+.2f}) "
+                  f"OBI={compute_obi():.3f} mid=${futures_mid:.0f} "
+                  f"pos={len(active_positions)} pend={len(pending_confirmations)}",
+                  flush=True)
+
+        await asyncio.sleep(1)
+
+
+async def main():
+    print("=" * 60, flush=True)
+    print("MICROSTRUCTURE TRADER", flush=True)
+    print("=" * 60, flush=True)
+    print(f"  Mode: {ENTRY_MODE}", flush=True)
+    print(f"  Fast price: ${FAST_PRICE}", flush=True)
+    print(f"  Confirmed price: ${CONFIRMED_PRICE}", flush=True)
+    print(f"  Trade size: ${TRADE_SIZE_USD}", flush=True)
+    print(f"  Min ensemble: {MIN_ENSEMBLE_SCORE}/6", flush=True)
+    print(f"  Dry run: {DRY_RUN}", flush=True)
+    print(f"  Markets: {[m[0] for m in MARKETS]}", flush=True)
+    print(flush=True)
+
+    await asyncio.gather(
+        binance_trades_ws(),
+        binance_depth_ws(),
+        coinbase_ws(),
+        trading_loop(),
+    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

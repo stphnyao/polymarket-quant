@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-mlb refresh trigger (16:00 UTC = 12:00 ET, between settle and pretip)
+
+[Timer]
+OnCalendar=*-*-* 16:00:00 UTC
+Persistent=true
+RandomizedDelaySec=180
+
+[Install]
+WantedBy=timers.target

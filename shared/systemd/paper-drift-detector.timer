@@ -1,0 +1,12 @@
+[Unit]
+Description=drift detector — daily after settle + perf_review
+
+[Timer]
+# Fires 30 min after perf_review (which fires at 14:30 UTC).
+# Pipeline order: settle (13:00 UTC) → perf_review (14:30) → drift (15:00).
+OnCalendar=*-*-* 15:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

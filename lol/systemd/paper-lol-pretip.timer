@@ -1,0 +1,27 @@
+[Unit]
+Description=paper-lol pretip — every 2h covering global LoL play windows
+
+[Timer]
+# LoL plays across a wide UTC window:
+#   LCK morning Korea = ~04:00-09:00 UTC
+#   LPL afternoon China = ~08:00-15:00 UTC
+#   LEC evening EU = ~16:00-22:00 UTC
+#   LCS evening NA = ~22:00-04:00 UTC (next day)
+# Every 2h with 4h look-ahead in predict_today covers all.
+OnCalendar=*-*-* 04:00:00 UTC
+OnCalendar=*-*-* 06:00:00 UTC
+OnCalendar=*-*-* 08:00:00 UTC
+OnCalendar=*-*-* 10:00:00 UTC
+OnCalendar=*-*-* 12:00:00 UTC
+OnCalendar=*-*-* 14:00:00 UTC
+OnCalendar=*-*-* 16:00:00 UTC
+OnCalendar=*-*-* 18:00:00 UTC
+OnCalendar=*-*-* 20:00:00 UTC
+OnCalendar=*-*-* 22:00:00 UTC
+OnCalendar=*-*-* 00:00:00 UTC
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=true
+RandomizedDelaySec=180
+
+[Install]
+WantedBy=timers.target

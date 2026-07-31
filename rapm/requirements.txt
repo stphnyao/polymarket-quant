@@ -1,0 +1,10 @@
+requests>=2.31
+pandas>=2.0
+pyarrow>=14
+tqdm>=4.66
+numpy>=1.26
+scipy>=1.11
+scikit-learn>=1.4
+catboost>=1.2
+ipykernel>=6.29
+matplotlib>=3.8

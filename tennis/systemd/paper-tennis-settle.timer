@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-tennis settle trigger — daily 13:00 UTC (Sackmann typically refreshed by ~12:00 UTC)
+
+[Timer]
+OnCalendar=*-*-* 13:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

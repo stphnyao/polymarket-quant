@@ -1,0 +1,14 @@
+[Unit]
+Description=cross-sport drift detector (Page-Hinkley CUSUM)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/shared
+EnvironmentFile=-/opt/paper-mlb/.env
+EnvironmentFile=-/opt/paper-lol/.env
+ExecStart=/usr/bin/python3 /opt/shared/drift_detector.py
+StandardOutput=append:/opt/shared/logs/drift_detector.log
+StandardError=append:/opt/shared/logs/drift_detector.log
+TimeoutStartSec=300

@@ -1,0 +1,13 @@
+[Unit]
+Description=paper-mlb pretip: pretip snapshot + BET/PASS Discord post
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paper-mlb
+EnvironmentFile=/opt/paper-mlb/.env
+ExecStart=/opt/paper-mlb/scripts/run_pretip.sh
+StandardOutput=append:/opt/paper-mlb/logs/pretip.log
+StandardError=append:/opt/paper-mlb/logs/pretip.log
+TimeoutStartSec=1800

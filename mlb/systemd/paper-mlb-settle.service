@@ -1,0 +1,13 @@
+[Unit]
+Description=paper-mlb settle: settle yesterday's bets + post summary
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paper-mlb
+EnvironmentFile=/opt/paper-mlb/.env
+ExecStart=/opt/paper-mlb/scripts/run_settle.sh
+StandardOutput=append:/opt/paper-mlb/logs/settle.log
+StandardError=append:/opt/paper-mlb/logs/settle.log
+TimeoutStartSec=1800

@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-tennis refresh trigger — daily 14:00 UTC (after settle, before pretip)
+
+[Timer]
+OnCalendar=*-*-* 14:00:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

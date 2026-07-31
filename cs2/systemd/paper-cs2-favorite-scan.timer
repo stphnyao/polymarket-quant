@@ -1,0 +1,10 @@
+[Unit]
+Description=Run paper-cs2 model-assisted favorite scan every 2 hours
+
+[Timer]
+OnCalendar=*-*-* 00/2:07:00 UTC
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

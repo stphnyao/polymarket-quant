@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-lol refresh — daily at 15:00 UTC (before evening pretips)
+
+[Timer]
+OnCalendar=*-*-* 15:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

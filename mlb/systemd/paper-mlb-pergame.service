@@ -1,0 +1,15 @@
+[Unit]
+Description=paper-mlb per-game scheduler: T-15min predictions for every game
+After=network-online.target paper-mlb-pretip.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/paper-mlb
+EnvironmentFile=/opt/paper-mlb/.env
+ExecStart=/opt/paper-mlb/scripts/run_pergame.sh
+StandardOutput=append:/opt/paper-mlb/logs/pergame.log
+StandardError=append:/opt/paper-mlb/logs/pergame.log
+TimeoutStartSec=43200
+Restart=on-failure
+RestartSec=60

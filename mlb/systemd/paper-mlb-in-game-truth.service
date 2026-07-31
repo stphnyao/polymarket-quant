@@ -1,0 +1,15 @@
+[Unit]
+Description=paper-mlb in-game truth-discount scanner
+After=network-online.target paper-mlb-refresh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/paper-mlb
+EnvironmentFile=/opt/paper-mlb/.env
+ExecStart=/opt/paper-mlb/scripts/run_in_game_truth.sh
+StandardOutput=append:/opt/paper-mlb/logs/in_game_truth.log
+StandardError=append:/opt/paper-mlb/logs/in_game_truth.log
+TimeoutStartSec=72000
+Restart=on-failure
+RestartSec=60

@@ -1,0 +1,13 @@
+[Unit]
+Description=paper-tennis refresh: Sackmann pull + rebuild feature parquets (Sunday: retrain artifact)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paper-tennis
+EnvironmentFile=/opt/paper-tennis/.env
+ExecStart=/opt/paper-tennis/scripts/refresh_local.sh
+StandardOutput=append:/opt/paper-tennis/logs/refresh.log
+StandardError=append:/opt/paper-tennis/logs/refresh.log
+TimeoutStartSec=3600

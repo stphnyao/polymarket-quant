@@ -1,0 +1,4 @@
+target/
+.env
+*.pyc
+.DS_Store

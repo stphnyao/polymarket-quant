@@ -1,0 +1,10 @@
+[Unit]
+Description=paper-mlb per-game scheduler trigger (21:30 UTC = ~25min before earliest typical first pitch; runs until last game fires)
+
+[Timer]
+OnCalendar=*-*-* 21:30:00 UTC
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

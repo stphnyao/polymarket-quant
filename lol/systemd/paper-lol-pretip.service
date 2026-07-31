@@ -1,0 +1,14 @@
+[Unit]
+Description=paper-lol pretip: refresh PM + predict_today
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/paper-lol
+EnvironmentFile=/opt/paper-lol/.env
+Environment=PYTHON=/opt/paper-lol/.venv/bin/python3
+ExecStart=/opt/paper-lol/scripts/run_pretip.sh
+StandardOutput=append:/opt/paper-lol/logs/pretip.log
+StandardError=append:/opt/paper-lol/logs/pretip.log
+TimeoutStartSec=1200

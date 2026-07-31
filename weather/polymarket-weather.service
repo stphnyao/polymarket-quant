@@ -1,0 +1,29 @@
+[Unit]
+Description=Polymarket Weather Forecast Arbitrage Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/polymarket-weather
+EnvironmentFile=/opt/polymarket-weather/.env
+ExecStart=/opt/polymarket-weather/polymarket-weather-rs --live
+Restart=on-failure
+RestartSec=30
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=polymarket-weather
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/polymarket-weather
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
